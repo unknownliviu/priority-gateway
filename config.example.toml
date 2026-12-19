@@ -42,6 +42,29 @@ mode = "priority"
 idle_hold_secs = 45
 lend_after_secs = 5
 
+# The inference server's own API key (`llama-server --api-key`, NInfer
+# `--api-key`, ...). When set, the gateway sends this key upstream on every
+# proxied request and discards whatever credential the client presented, so
+# guests use their own guest tokens and never see the server key. Leave it
+# unset for a keyless server (client credentials are then forwarded as-is).
+# `PRIORITY_GATEWAY_UPSTREAM_API_KEY` in the environment overrides this.
+# Keep the real config mode 0600; this example is a placeholder.
+# upstream_api_key = "CHANGE-ME"
+
+# Guest API tokens. When this list is non-empty, a non-owner (Tailscale
+# guest) must present one as `Authorization: Bearer <token>` (or
+# `x-api-key: <token>`) or every proxied route answers 401; owners, by
+# Tailscale identity, need no token. Leave it empty for the historical
+# behaviour: any non-owner tailnet peer is a guest. Tokens must be at
+# least 16 characters, whitespace-free, and unique. Keep the real config
+# mode 0600.
+# [[guest_tokens]]
+# name = "guest-one"
+# token = "CHANGE-ME-at-least-16-chars"
+# [[guest_tokens]]
+# name = "guest-two"
+# token = "CHANGE-ME-at-least-16-chars"
+
 # Who is the owner (see "Owner and guests" in the README). Loopback, this
 # machine's own Tailscale addresses, and every device logged in as this
 # machine's Tailscale user are the owner without being listed.
