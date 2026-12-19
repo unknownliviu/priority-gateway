@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use http::header::{
-    CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER,
-    TRANSFER_ENCODING,
+    AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN,
+    RETRY_AFTER, TRANSFER_ENCODING,
 };
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body::Frame;
@@ -117,6 +117,7 @@ pub struct Stats {
     rejected_full: AtomicU64,
     upstream_errors: AtomicU64,
     refused_guest_route: AtomicU64,
+    refused_guest_token: AtomicU64,
     refused_web_page: AtomicU64,
     guest_output_capped: AtomicU64,
     client_stalls: AtomicU64,
@@ -178,6 +179,7 @@ impl Stats {
             rejected_full: AtomicU64::new(0),
             upstream_errors: AtomicU64::new(0),
             refused_guest_route: AtomicU64::new(0),
+            refused_guest_token: AtomicU64::new(0),
             refused_web_page: AtomicU64::new(0),
             guest_output_capped: AtomicU64::new(0),
             client_stalls: AtomicU64::new(0),
@@ -345,6 +347,43 @@ async fn handle(
         return json_error(StatusCode::BAD_REQUEST, "bad request target", true);
     }
     let path = uri.path();
+    if path == "/gateway/queue" || path == "/gateway/queue.html" {
+        if method != Method::GET {
+            return json_error(StatusCode::METHOD_NOT_ALLOWED, "use GET", true);
+        }
+        if path == "/gateway/queue.html" {
+            // Static page only; it sends the guest token itself to
+            // /gateway/queue and reveals nothing without one.
+            let bytes = Bytes::from_static(include_bytes!("queue.html"));
+            let mut response = Response::new(GwBody {
+                kind: GwKind::Full {
+                    inner: Full::new(bytes),
+                },
+            });
+            *response.status_mut() = StatusCode::OK;
+            response
+                .headers_mut()
+                .insert("content-type", HeaderValue::from_static("text/html; charset=utf-8"));
+            response.headers_mut().insert(
+                "cache-control",
+                HeaderValue::from_static("no-store"),
+            );
+            return response;
+        }
+        // Loopback and the owner's own devices classify as owner and need
+        // no token; guests must present one when guest_tokens is
+        // configured (same rule as the proxied routes). Read-only counts
+        // only, so no Origin/Host check.
+        let role = shared.identity.classify(peer).await;
+        if role == Role::Guest && !guest_token_ok(&shared.config, request.headers()) {
+            shared
+                .stats
+                .refused_guest_token
+                .fetch_add(1, Ordering::Relaxed);
+            return error_for_path(path, StatusCode::UNAUTHORIZED, "guest token required", true);
+        }
+        return queue_response(&shared);
+    }
     if path == "/gateway/status" {
         if method == Method::GET && peer_is_local(peer) && host_is_local(request.headers()) {
             if request.headers().contains_key(ORIGIN) {
@@ -378,6 +417,16 @@ async fn handle(
     // `/metrics` and browsers cannot bypass CSRF checks on remote or bypassed
     // routes.
     let role = shared.identity.classify(peer).await;
+    if role == Role::Guest && !guest_token_ok(&shared.config, request.headers()) {
+        shared
+            .stats
+            .refused_guest_token
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(suppressed) = shared.stats.log_ok(peer) {
+            info!(suppressed, %peer, role = role.as_str(), method = %method, path = %log_path(path), "refused: missing or invalid guest token");
+        }
+        return error_for_path(path, StatusCode::UNAUTHORIZED, "guest token required", true);
+    }
     if role == Role::Guest && !guest_may_use(&method, path) {
         shared
             .stats
@@ -869,6 +918,48 @@ async fn proxy_buffered(
     response
 }
 
+/// The credential a guest presented: `Authorization: Bearer <token>`, or
+/// `x-api-key: <token>` for Anthropic-style clients.
+fn presented_guest_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(value) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(token) = value.strip_prefix("Bearer ") {
+            let token = token.trim();
+            if !token.is_empty() {
+                return Some(token.to_string());
+            }
+        }
+    }
+    headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+}
+
+/// True when no guest tokens are configured (identity alone classifies
+/// guests, as before) or the presented token matches a configured one.
+/// Every configured token is compared, so timing does not reveal which
+/// entry, if any, matched.
+fn guest_token_ok(config: &Config, headers: &HeaderMap) -> bool {
+    if config.guest_tokens.is_empty() {
+        return true;
+    }
+    let Some(presented) = presented_guest_token(headers) else {
+        return false;
+    };
+    let mut matched = false;
+    for (_, expected) in &config.guest_tokens {
+        let mut diff = presented.len() ^ expected.len();
+        for (a, b) in presented.bytes().zip(expected.bytes()) {
+            diff |= (a ^ b) as usize;
+        }
+        diff |= presented.len().saturating_sub(expected.len());
+        matched |= diff == 0;
+    }
+    matched
+}
+
 fn build_upstream_request(
     shared: &Shared,
     peer: IpAddr,
@@ -878,6 +969,16 @@ fn build_upstream_request(
     body: BufferedBody,
 ) -> Result<Request<BufferedBody>, ()> {
     strip_request_headers(&mut headers);
+    // When the server has an API key, present the configured one instead
+    // of the client's credential. With no configured key, forward the
+    // client's credential unchanged (the pre-token behaviour).
+    if let Some(key) = &shared.config.upstream_api_key {
+        headers.remove(AUTHORIZATION);
+        headers.remove("x-api-key");
+        if let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}")) {
+            headers.insert(AUTHORIZATION, value);
+        }
+    }
     headers.insert(HOST, shared.config.upstream_authority.clone());
     headers.insert("x-forwarded-for", peer_forwarded_for(peer));
     headers.insert(CONNECTION, HeaderValue::from_static("close"));
@@ -1346,6 +1447,28 @@ fn parallelism_response(shared: &Shared, previous: Option<usize>) -> Response<Gw
     json_body(StatusCode::OK, body, false)
 }
 
+/// Guest-facing queue snapshot: only what a guest needs to know whether
+/// to send a request now. No owner identity, prompts, or per-peer data.
+/// (Contrast `/gateway/status`, which is loopback-only and full.)
+fn queue_response(shared: &Shared) -> Response<GwBody> {
+    let snapshot = shared.scheduler.snapshot();
+    let busy = snapshot.inflight_owner + snapshot.inflight_guest >= snapshot.parallelism;
+    let body = serde_json::json!({
+        "mode": snapshot.mode.as_str(),
+        "parallelism": snapshot.parallelism,
+        "inflight_guest": snapshot.inflight_guest,
+        "inflight_owner": snapshot.inflight_owner,
+        "guest_waiting": snapshot.guest_waiting,
+        "guest_queue_limit": snapshot.guest_queue_limit,
+        "busy": busy,
+        "owner_idle_secs": snapshot.owner_idle.map(|idle| idle.as_secs_f64()),
+        "idle_hold_secs": shared.config.idle_hold.as_secs_f64(),
+        "guest_max_output_tokens": shared.config.guest_max_output_tokens,
+        "upstream_ok": shared.identity.ready(),
+    });
+    json_body(StatusCode::OK, body, false)
+}
+
 fn status_response(shared: &Shared) -> Response<GwBody> {
     let snapshot = shared.scheduler.snapshot();
     let body = serde_json::json!({
@@ -1370,6 +1493,7 @@ fn status_response(shared: &Shared) -> Response<GwBody> {
         "rejected_full": shared.stats.rejected_full.load(Ordering::Relaxed),
         "upstream_errors": shared.stats.upstream_errors.load(Ordering::Relaxed),
         "refused_guest_route": shared.stats.refused_guest_route.load(Ordering::Relaxed),
+        "refused_guest_token": shared.stats.refused_guest_token.load(Ordering::Relaxed),
         "refused_web_page": shared.stats.refused_web_page.load(Ordering::Relaxed),
         "guest_output_capped": shared.stats.guest_output_capped.load(Ordering::Relaxed),
         "client_stalls": shared.stats.client_stalls.load(Ordering::Relaxed),
@@ -1882,6 +2006,8 @@ mod tests {
             owner_node_names: vec![],
             guest_node_names: vec![],
             tailscale_socket: "/no/such/socket".into(),
+            upstream_api_key: None,
+            guest_tokens: vec![],
         }
     }
 
@@ -2642,6 +2768,128 @@ mod tests {
         // Only the two GPU generation POSTs consume GPU scheduler slots;
         // `/api/show`, `/models`, and `/models/*` use the dedicated non-GPU pool.
         assert_eq!(shared.stats.admitted_guest.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guest_tokens_gate_guests_and_upstream_key_replaces_credentials() {
+        let seen_auth: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&seen_auth);
+        let upstream = bind_mock(Arc::new(move |request: Request<Incoming>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.lock().unwrap().push(
+                    request
+                        .headers()
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string),
+                );
+                full_response(StatusCode::OK, b"{}")
+            }
+        }))
+        .await;
+        let mut shared = Shared::with_identity(
+            test_config(upstream, 0, 4, 2048, 1),
+            Identity::from_fn(test_role),
+        );
+        shared.config.upstream_api_key = Some("upstream-secret".into());
+        shared.config.guest_tokens = vec![("guest-one".into(), "guest-one-token-1234".into())];
+        let shared = Arc::new(shared);
+        shared.scheduler.spawn_pump();
+        let proxy = spawn_proxy(Arc::clone(&shared)).await;
+        let guest = Some("127.0.0.2:0");
+        let ask = |extra: &'static str, from: Option<&'static str>| async move {
+            status_of(
+                &exchange(
+                    proxy,
+                    from,
+                    &format!(
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n{extra}Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    ),
+                )
+                .await,
+            )
+        };
+        // No token or a wrong token: 401.
+        assert_eq!(ask("", guest).await, 401);
+        assert_eq!(
+            ask("Authorization: Bearer guest-one-token-9999\r\n", guest).await,
+            401
+        );
+        // Valid token (Bearer and x-api-key forms) reaches the upstream,
+        // which only ever sees the configured upstream key.
+        assert_eq!(
+            ask("Authorization: Bearer guest-one-token-1234\r\n", guest).await,
+            200
+        );
+        assert_eq!(
+            ask("x-api-key: guest-one-token-1234\r\n", guest).await,
+            200
+        );
+        // The owner needs no guest token.
+        assert_eq!(ask("", None).await, 200);
+        assert_eq!(
+            shared.stats.refused_guest_token.load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            *seen_auth.lock().unwrap(),
+            vec![
+                Some("Bearer upstream-secret".to_string()),
+                Some("Bearer upstream-secret".to_string()),
+                Some("Bearer upstream-secret".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guest_queue_endpoint_is_token_checked_and_page_served() {
+        let upstream = bind_mock(Arc::new(recording_mock(Arc::new(std::sync::Mutex::new(
+            Vec::new(),
+        ))))).await;
+        let mut shared = Shared::with_identity(
+            test_config(upstream, 0, 4, 2048, 1),
+            Identity::from_fn(test_role),
+        );
+        shared.config.guest_tokens = vec![("guest-one".into(), "guest-one-token-1234".into())];
+        let shared = Arc::new(shared);
+        shared.scheduler.spawn_pump();
+        let proxy = spawn_proxy(Arc::clone(&shared)).await;
+        let guest = Some("127.0.0.2:0");
+        let ask = |extra: &'static str, from: Option<&'static str>| async move {
+            exchange(
+                proxy,
+                from,
+                &format!(
+                    "GET /gateway/queue HTTP/1.1\r\nHost: localhost\r\n{extra}Connection: close\r\n\r\n"
+                ),
+            )
+            .await
+        };
+        // Guest without / with a wrong token: 401, and no queue data leaks.
+        assert_eq!(status_of(&ask("", guest).await), 401);
+        assert_eq!(
+            status_of(&ask("Authorization: Bearer wrong-token-value\r\n", guest).await),
+            401
+        );
+        // Valid guest token: 200 with guest-relevant fields only.
+        let ok = ask("Authorization: Bearer guest-one-token-1234\r\n", guest).await;
+        assert_eq!(status_of(&ok), 200, "{ok}");
+        assert!(ok.contains("\"guest_waiting\":0"), "{ok}");
+        assert!(ok.contains("\"parallelism\":1"), "{ok}");
+        assert!(!ok.contains("\"admitted_owner\""), "{ok}");
+        // Loopback needs no token.
+        assert_eq!(status_of(&ask("", None).await), 200);
+        // The status page is served to anyone; it holds no data itself.
+        let page = exchange(
+            proxy,
+            guest,
+            "GET /gateway/queue.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_of(&page), 200);
+        assert!(page.contains("/gateway/queue"), "{page}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

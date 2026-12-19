@@ -17,6 +17,13 @@ loopback port.
 - **Identity from Tailscale.** Each peer is classified by asking the local
   `tailscaled` who owns the connecting address. Client headers are never
   trusted; forwarding headers are stripped.
+- **Guest tokens.** When `guest_tokens` is set, a non-owner peer must also
+  present one of its tokens (`Authorization: Bearer <token>` or
+  `x-api-key`) or every proxied route answers 401. With
+  `upstream_api_key` set, the gateway replaces the client's credential
+  with the server's key before forwarding, so guests never hold it.
+  Empty `guest_tokens` keeps the historical behaviour: Tailscale
+  identity alone classifies guests.
 - **Guest limits.** Guests reach only generation and model-description routes,
   their output length is capped, and each remote device has a connection limit.
 - **Owner protection.** A request from this machine that carries a foreign
@@ -173,6 +180,20 @@ generation bodies (`Content-Encoding`) are refused with 415 and malformed or
 non-object JSON payloads are refused with 400. This stops a reply that never
 ends from holding a guest slot until the context is full. Set it to 0 to turn
 the cap off. The owner is never capped.
+
+## Guest status page
+
+Guests can check whether a slot is free before sending a request:
+
+- `GET /gateway/queue.html` — a plain page that polls the queue and says
+  "A slot is free" or "Busy". Guests paste their guest token on the page;
+  it stays in the browser tab and is only sent to `/gateway/queue`.
+- `GET /gateway/queue` — JSON with only guest-relevant counts: `mode`,
+  `parallelism`, `inflight_guest`, `inflight_owner`, `guest_waiting`,
+  `guest_queue_limit`, `busy`, `owner_idle_secs`, `idle_hold_secs`, and
+  `guest_max_output_tokens`. Guests need a valid `guest_tokens` entry
+  (`Authorization: Bearer <token>`, when configured); the owner needs
+  none. It never exposes `/gateway/status`'s counters or identities.
 
 ## Status and logs
 

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Priority gateway &mdash; is a slot free?</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 34rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5; }
+  #state { font-size: 1.5rem; font-weight: 700; margin: 1rem 0; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: .25rem 1.5rem; }
+  dt { font-weight: 600; } dd { margin: 0; }
+  input { width: 100%; padding: .5rem; box-sizing: border-box; }
+  .hint { color: #555; font-size: .9rem; }
+</style>
+</head>
+<body>
+<h1>Is a slot free?</h1>
+<p class="hint">Paste your guest token, then this page polls the gateway every 5 seconds. The token stays in this browser tab only.</p>
+<label for="token">Guest token</label>
+<input id="token" type="password" autocomplete="off" placeholder="guest token">
+<p id="state">Enter your token to check.</p>
+<dl>
+  <dt>Slots in use</dt><dd id="slots">&mdash;</dd>
+  <dt>Guests waiting</dt><dd id="waiting">&mdash;</dd>
+  <dt>Mode</dt><dd id="mode">&mdash;</dd>
+  <dt>Updated</dt><dd id="updated">&mdash;</dd>
+</dl>
+<p class="hint" id="detail"></p>
+<script>
+const tokenEl = document.getElementById("token");
+const stateEl = document.getElementById("state");
+tokenEl.value = sessionStorage.getItem("guestToken") || "";
+tokenEl.addEventListener("change", () => {
+  sessionStorage.setItem("guestToken", tokenEl.value.trim());
+  poll();
+});
+async function poll() {
+  const token = tokenEl.value.trim();
+  if (!token) { stateEl.textContent = "Enter your token to check."; return; }
+  try {
+    const res = await fetch("/gateway/queue", { headers: { Authorization: "Bearer " + token } });
+    if (res.status === 401) { stateEl.textContent = "That token was not accepted."; return; }
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const q = await res.json();
+    const used = q.inflight_guest + q.inflight_owner;
+    document.getElementById("slots").textContent = used + " of " + q.parallelism;
+    document.getElementById("waiting").textContent = q.guest_waiting + " of " + q.guest_queue_limit + " allowed";
+    document.getElementById("mode").textContent = q.mode;
+    document.getElementById("updated").textContent = new Date().toLocaleTimeString();
+    if (q.busy) {
+      stateEl.textContent = "Busy — a request is running. You can send one; it will wait in the queue.";
+      document.getElementById("detail").textContent =
+        "Guests are served after the owner is idle (" + q.idle_hold_secs + "s). " +
+        (q.owner_idle_secs == null ? "" : "Owner has been idle for " + Math.round(q.owner_idle_secs) + "s.");
+    } else {
+      stateEl.textContent = "A slot is free — go ahead.";
+      document.getElementById("detail").textContent = "";
+    }
+  } catch (e) {
+    stateEl.textContent = "Could not reach the gateway (" + e.message + ").";
+  }
+}
+tokenEl.addEventListener("keydown", (e) => { if (e.key === "Enter") poll(); });
+poll();
+setInterval(poll, 5000);
+</script>
+</body>
+</html>
